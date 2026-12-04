@@ -1,4 +1,4 @@
-"""Research Agent X: multi-agent research assistant (LangGraph + Streamlit)."""
+"""Research Agent X: multi-agent research assistant (LangGraph + Streamlit + Groq)."""
 import operator
 import os
 import re
@@ -15,17 +15,53 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
+st.set_page_config(page_title="Research Agent X", page_icon="🔎", layout="wide")
 load_dotenv()
-MODEL = os.getenv("MODEL_NAME", "llama-3.3-70b-versatile")
-MAX_REVISIONS = int(os.getenv("MAX_REVISIONS", "2"))
+
+
+# ============ 0. SETTINGS & SECRETS ============
+def get_secret(name, default=None):
+    """Read from Streamlit Secrets first, then environment variables / .env."""
+    try:
+        if name in st.secrets:
+            return str(st.secrets[name])
+    except Exception:
+        pass
+    return os.getenv(name, default)
+
+
+GROQ_API_KEY = get_secret("GROQ_API_KEY")
+PREFERRED_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+MAX_REVISIONS = int(get_secret("MAX_REVISIONS", "2"))
 MAX_SOURCES, CHARS_PER_SOURCE = 12, 700   # keeps prompts small for Groq's free tier
+SKIP_WORDS = ("whisper", "orpheus", "guard", "safeguard", "tts", "compound")  # not chat models
+
+if not GROQ_API_KEY:
+    st.error("🔑 GROQ_API_KEY is missing. Add it in Manage app → Settings → Secrets.")
+    st.stop()
 
 
-# ============ 1. SHARED STATE (memory every agent reads/writes) ============
+@st.cache_data(ttl=3600, show_spinner=False)
+def available_chat_models(api_key):
+    """Ask Groq which models exist right now, so a retired model never breaks the app."""
+    try:
+        from groq import Groq
+        ids = [m.id for m in Groq(api_key=api_key).models.list().data]
+        ids = [i for i in ids if not any(w in i.lower() for w in SKIP_WORDS)]
+    except Exception:
+        ids = []
+    ordered = [m for m in PREFERRED_MODELS if m in ids] + sorted(m for m in ids if m not in PREFERRED_MODELS)
+    return ordered or PREFERRED_MODELS
+
+
+MODEL = None  # chosen in the sidebar below
+
+
+# ============ 1. SHARED STATE ============
 class ResearchState(TypedDict, total=False):
     question: str
     plan: list[str]
-    doc_chunks: list[dict]      # chunks from uploaded PDFs
+    doc_chunks: list[dict]
     sources: list[dict]
     analysis: str
     chart: dict | None
@@ -33,7 +69,7 @@ class ResearchState(TypedDict, total=False):
     critique: dict
     feedback: str
     revisions: int
-    trace: Annotated[list[dict], operator.add]   # every agent appends a log entry
+    trace: Annotated[list[dict], operator.add]
 
 
 # ============ 2. STRUCTURED OUTPUT FORMATS ============
@@ -59,10 +95,9 @@ class Critique(BaseModel):
 
 # ============ 3. HELPERS ============
 def get_llm(temp=0.2):
-    return ChatGroq(model=MODEL, temperature=temp, max_retries=3)
+    return ChatGroq(model=MODEL, temperature=temp, max_retries=3, api_key=GROQ_API_KEY)
 
 def ask_structured(schema, prompt, temp=0.2):
-    """Ask the LLM for a structured answer. Returns (result, tokens, seconds)."""
     start = time.perf_counter()
     out = get_llm(temp).with_structured_output(schema, include_raw=True).invoke(prompt)
     if out.get("parsed") is None:
@@ -96,7 +131,6 @@ def web_search(query, k=4):
         return []
 
 def pdf_to_chunks(files, size=1000):
-    """Read uploaded PDFs and split them into ~1000-character chunks."""
     from pypdf import PdfReader
     chunks = []
     for f in files:
@@ -108,7 +142,6 @@ def pdf_to_chunks(files, size=1000):
     return chunks
 
 def search_docs(query, chunks, k=2):
-    """Simple keyword retrieval: rank PDF chunks by how many query words they contain."""
     words = {w for w in re.findall(r"\w+", query.lower()) if len(w) > 3}
     scored = [(sum(w in c["content"].lower() for w in words), c) for c in chunks]
     return [c for score, c in sorted(scored, key=lambda x: -x[0])[:k] if score > 0]
@@ -132,8 +165,7 @@ def researcher(state):
     seen = {s["url"] for s in sources}
     start = time.perf_counter()
 
-    # ⚡ run all web searches at the same time
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=3) as pool:          # ⚡ parallel web searches
         web_results = list(pool.map(web_search, queries))
 
     for q, results in zip(queries, web_results):
@@ -237,19 +269,24 @@ def build_graph(human_in_loop=True):
 
 
 # ============ 6. STREAMLIT UI ============
-st.set_page_config(page_title="Research Agent X", page_icon="🔎", layout="wide")
 ss = st.session_state
 ss.setdefault("stage", "input")    # input → review → done
 
 with st.sidebar:
     st.title("🔎 Research Agent X")
     st.caption("A team of AI agents that researches, writes and fact-checks.")
+
+    models = available_chat_models(GROQ_API_KEY)
+    wanted = get_secret("MODEL_NAME")
+    default_idx = models.index(wanted) if wanted in models else 0
+    MODEL = st.selectbox("🧠 Model", models, index=default_idx)
+
     human_in_loop = st.toggle("👤 Review plan before research", value=True)
     pdfs = st.file_uploader("📄 Add your own PDFs (optional)", type="pdf",
                             accept_multiple_files=True, key="pdfs")
     st.divider()
     st.markdown("**Agent flow**\n\n🧭 Planner → 👤 You → 🌐 Researcher → 📊 Analyst → ✍️ Writer → 🧐 Critic ↺")
-    st.markdown(f"**Model:** `{MODEL}`  \n**Max critic loops:** {MAX_REVISIONS}")
+    st.markdown(f"**Max critic loops:** {MAX_REVISIONS}")
     if st.button("🔄 New research", width="stretch"):
         ss.clear()
         st.rerun()
@@ -260,7 +297,6 @@ def config():
 
 
 def run_agents(inputs):
-    """Run the graph and show each agent's progress live."""
     with st.status("🤖 Agents are working...", expanded=True) as status:
         try:
             for chunk in ss.graph.stream(inputs, config(), stream_mode="updates"):
@@ -273,6 +309,8 @@ def run_agents(inputs):
         except Exception as e:
             status.update(label="❌ Something went wrong", state="error")
             st.error(f"{type(e).__name__}: {e}")
+            if "rate" in str(e).lower() or "429" in str(e):
+                st.info("⏳ Groq free-tier limit reached. Wait one minute and try again, or pick a smaller model in the sidebar.")
             st.stop()
     return ss.graph.get_state(config())
 
