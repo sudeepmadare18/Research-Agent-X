@@ -12,6 +12,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Annotated, Literal, TypedDict
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -43,6 +44,8 @@ PREFERRED_MODELS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-2
 NOT_CHAT_MODELS = ("whisper", "orpheus", "guard", "tts", "compound")
 MAX_SOURCES = 12          # sources sent to the LLM (keeps prompts small for the free tier)
 CHARS_PER_SOURCE = 700
+EMBED_MODEL = "BAAI/bge-small-en-v1.5"   # embedding model for PDF vector search
+MIN_SIMILARITY = 0.5                     # ignore PDF chunks less similar than this (bge scale)
 
 MODEL = PREFERRED_MODELS[0]   # replaced by the sidebar choice
 
@@ -186,24 +189,60 @@ def web_search(query, k=4):
         return []
 
 
-def pdf_to_chunks(files, size=1000):
+# ---------- Vector RAG over your PDFs: chunk → embed → FAISS → semantic search ----------
+@st.cache_resource(show_spinner="Loading embedding model (first time only)...")
+def get_embedder():
+    """Small, fast embedding model (384 dims). Runs on CPU, no API key needed."""
+    from fastembed import TextEmbedding
+    return TextEmbedding(EMBED_MODEL)
+
+
+def embed(texts, is_query=False):
+    """Turn texts into normalised vectors (so inner product = cosine similarity)."""
+    model = get_embedder()
+    vecs = model.query_embed(texts) if is_query else model.embed(texts)
+    arr = np.array(list(vecs), dtype="float32")
+    return arr / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-12)
+
+
+def pdf_to_chunks(files, size=800, overlap=150):
+    """Read PDFs and split into overlapping chunks, then embed every chunk."""
     from pypdf import PdfReader
     chunks = []
     for f in files:
         for page_no, page in enumerate(PdfReader(f).pages, 1):
-            text = (page.extract_text() or "").strip()
-            for i in range(0, len(text), size):
-                chunks.append({"title": f"{f.name} (page {page_no})",
-                               "url": f"pdf://{f.name}#page={page_no}&part={i // size}",
-                               "content": text[i:i + size]})
+            text = re.sub(r"\s+", " ", page.extract_text() or "").strip()
+            for part, i in enumerate(range(0, len(text), size - overlap)):
+                piece = text[i:i + size]
+                if len(piece) > 50:
+                    chunks.append({"title": f"{f.name} (page {page_no})",
+                                   "url": f"pdf://{f.name}#page={page_no}&part={part}",
+                                   "content": piece})
+    if chunks:
+        vectors = embed([c["content"] for c in chunks])
+        for c, v in zip(chunks, vectors):
+            c["vec"] = v.tolist()
     return chunks
 
 
-def search_docs(query, chunks, k=2):
-    """Simple keyword retrieval: rank PDF chunks by how many query words they contain."""
-    words = {w for w in re.findall(r"\w+", query.lower()) if len(w) > 3}
-    scored = [(sum(w in c["content"].lower() for w in words), c) for c in chunks]
-    return [c for score, c in sorted(scored, key=lambda x: -x[0])[:k] if score > 0]
+def vector_search(queries, chunks, k=3):
+    """Semantic search with FAISS: for each query, return the top-k most similar PDF chunks."""
+    if not chunks or not queries:
+        return [[] for _ in queries]
+    import faiss
+    matrix = np.array([c["vec"] for c in chunks], dtype="float32")
+    index = faiss.IndexFlatIP(matrix.shape[1])        # inner product on normalised vectors = cosine
+    index.add(matrix)
+    scores, ids = index.search(embed(queries, is_query=True), min(k, len(chunks)))
+    results = []
+    for row_scores, row_ids in zip(scores, ids):
+        hits = []
+        for score, idx in zip(row_scores, row_ids):
+            if idx >= 0 and score >= MIN_SIMILARITY:
+                hit = {key: val for key, val in chunks[idx].items() if key != "vec"}
+                hits.append({**hit, "score": round(float(score), 3)})
+        results.append(hits)
+    return results
 
 
 # =====================================================================
@@ -227,17 +266,21 @@ def researcher(state):
     seen = {s["url"] for s in sources}
     start = time.perf_counter()
 
-    with ThreadPoolExecutor(max_workers=3) as pool:            # ⚡ searches run in parallel
+    doc_hits = vector_search(queries, state.get("doc_chunks", []))   # 📄 semantic search in your PDFs
+    with ThreadPoolExecutor(max_workers=3) as pool:                   # ⚡ web searches run in parallel
         web_results = list(pool.map(web_search, queries))
 
-    for q, results in zip(queries, web_results):
-        for r in search_docs(q, state.get("doc_chunks", [])) + results:   # 📄 your PDFs first
+    pdf_count = 0
+    for q, pdf_results, results in zip(queries, doc_hits, web_results):
+        pdf_count += len(pdf_results)
+        for r in pdf_results + results:                                # PDFs first: your data wins
             if r["url"] and r["url"] not in seen:
                 seen.add(r["url"])
                 sources.append({"id": len(sources) + 1, "query": q, **r})
 
     return {"sources": sources,
-            "trace": log("🌐 Researcher", f"{len(queries)} searches → {len(sources)} sources",
+            "trace": log("🌐 Researcher",
+                         f"{len(queries)} queries → {pdf_count} PDF chunks + web → {len(sources)} sources",
                          0, time.perf_counter() - start)}
 
 
@@ -372,7 +415,7 @@ with st.sidebar:
     st.markdown("**How it works**\n\n"
                 "1. 🧭 **Planner** splits your question\n"
                 "2. 👤 **You** approve the plan\n"
-                "3. 🌐 **Researcher** searches web + PDFs\n"
+                "3. 🌐 **Researcher** web search + vector search (FAISS) in your PDFs\n"
                 "4. 📊 **Analyst** extracts facts & numbers\n"
                 "5. ✍️ **Writer** drafts a cited report\n"
                 "6. 🧐 **Critic** fact-checks, sends back if wrong ↺")
@@ -412,7 +455,11 @@ def run_agents(inputs):
 def start_research(question):
     ss.thread_id = str(uuid.uuid4())
     ss.graph = build_graph(human_in_loop)
-    chunks = pdf_to_chunks(pdfs) if pdfs else []
+    chunks = []
+    if pdfs:
+        with st.spinner("📚 Reading, chunking and embedding your PDFs..."):
+            chunks = pdf_to_chunks(pdfs)
+        st.toast(f"📚 Indexed {len(chunks)} chunks from {len(pdfs)} PDF(s) into the vector index")
     snapshot = run_agents({"question": question, "doc_chunks": chunks})
     if snapshot.next:
         ss.stage = "review"
@@ -492,7 +539,8 @@ elif ss.stage == "done" and ss.get("result"):
         for s in sources:
             is_pdf = s["url"].startswith("pdf://")
             with st.expander(f"{'📄' if is_pdf else '🌐'} [{s['id']}] {s['title']}"):
-                st.caption(f"Found by: {s['query']}")
+                score = f" · similarity {s['score']}" if "score" in s else ""
+                st.caption(f"Found by: {s['query']}{score}")
                 st.write(s["content"])
                 if not is_pdf:
                     st.markdown(f"[Open source]({s['url']})")
