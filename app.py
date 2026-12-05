@@ -10,6 +10,8 @@ import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
+from html import escape
 from typing import Annotated, Literal, TypedDict
 
 import numpy as np
@@ -46,6 +48,12 @@ MAX_SOURCES = 12          # sources sent to the LLM (keeps prompts small for the
 CHARS_PER_SOURCE = 700
 EMBED_MODEL = "BAAI/bge-small-en-v1.5"   # embedding model for PDF vector search
 MIN_SIMILARITY = 0.5                     # ignore PDF chunks less similar than this (bge scale)
+TODAY = date.today().strftime("%B %Y")   # e.g. "December 2026": tells agents what "latest" means
+
+
+def clean_citations(text):
+    """Some models write citations as 【3】 or 【3†source】. Convert them all to [3]."""
+    return re.sub(r"【\s*(\d+)[^】]*】", r"[\1]", text or "")
 
 MODEL = PREFERRED_MODELS[0]   # replaced by the sidebar choice
 
@@ -249,9 +257,11 @@ def vector_search(queries, chunks, k=3):
 # 5. THE AGENTS
 # =====================================================================
 def planner(state):
-    plan, tok, s = ask_structured(Plan, f"""You are a research planner.
+    plan, tok, s = ask_structured(Plan, f"""You are a research planner. Today is {TODAY}.
 Break the question into 3-5 short web search queries covering different angles
 (facts, numbers, recent news, comparisons).
+Focus on the LATEST information: add the current year or words like "latest" to queries
+where recency matters, so old articles are not returned.
 
 Question: {state['question']}""")
     subs = [q.strip() for q in plan.sub_questions if q.strip()][:5] or [state["question"]]
@@ -300,7 +310,7 @@ Sources:
     chart = None
     if a.chart and 0 < len(a.chart.labels) == len(a.chart.values):
         chart = a.chart.model_dump()
-    return {"analysis": a.findings, "chart": chart,
+    return {"analysis": clean_citations(a.findings), "chart": chart,
             "trace": log("📊 Analyst", "findings ready" + (" + chart" if chart else ""), tok, s)}
 
 
@@ -309,7 +319,10 @@ def writer(state):
     if state.get("feedback"):
         fix = (f"\n\nA reviewer rejected your last draft. Fix these issues:\n{state['feedback']}"
                f"\n\nLast draft:\n{state.get('report', '')}")
-    report, tok, s = ask_text(f"""You are a senior research writer. Write a markdown report with these sections:
+    report, tok, s = ask_text(f"""You are a senior research writer. Today is {TODAY}.
+If a source describes something as "upcoming" or "expected" but its date has already passed, say the information may be outdated.
+Cite sources ONLY in the format [2], never 【2】.
+Write a markdown report with these sections:
 ## Summary
 ## Key Findings
 ## Details (use a table if it helps)
@@ -323,12 +336,15 @@ Analyst findings:
 
 Sources:
 {format_sources(state['sources'])}{fix}""")
-    return {"report": report, "trace": log("✍️ Writer", "revised draft" if fix else "first draft", tok, s)}
+    return {"report": clean_citations(report),
+            "trace": log("✍️ Writer", "revised draft" if fix else "first draft", tok, s)}
 
 
 def critic(state):
     try:
-        c, tok, s = ask_structured(Critique, f"""You are a strict fact-checker. Compare the report with the sources.
+        c, tok, s = ask_structured(Critique, f"""You are a strict fact-checker. Today is {TODAY}.
+Compare the report with the sources. Also flag OUTDATED information (e.g. a "2024-2025 launch" that is now in the past)
+and use research_more with newer queries if the sources are old.
 Check: 1) is every claim supported by the cited source? 2) does it fully answer the question? 3) are citations present?
 Choose verdict:
 - "approve" if score >= 8 and there are no unsupported claims
@@ -393,53 +409,177 @@ def build_graph(human_in_loop=True):
 # =====================================================================
 # 7. STREAMLIT UI
 # =====================================================================
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500&display=swap');
+
+:root {
+  --ink: #0f172a; --muted: #64748b; --line: #e2e8f0; --card: #ffffff; --soft: #f8fafc;
+  --brand: #4f46e5; --brand2: #7c3aed; --ok: #059669; --warn: #d97706; --bad: #dc2626;
+}
+html, body, [class*="css"], .stMarkdown, .stTextInput, .stButton, .stTabs { font-family: 'Plus Jakarta Sans', sans-serif; }
+.block-container { padding-top: 1.6rem; max-width: 1200px; }
+#MainMenu, footer { visibility: hidden; }
+
+/* ---------- hero ---------- */
+.hero { position: relative; overflow: hidden; border-radius: 22px; padding: 30px 34px; margin-bottom: 18px;
+  background: radial-gradient(circle at 85% 20%, rgba(167,139,250,.55), transparent 45%),
+              linear-gradient(120deg, #1e1b4b 0%, #312e81 45%, #4f46e5 100%); color: #fff; }
+.hero h1 { font-size: 2.3rem; font-weight: 800; margin: 0 0 6px 0; letter-spacing: -0.5px; color: #fff; }
+.hero p { font-size: 1.05rem; color: #c7d2fe; margin: 0 0 16px 0; max-width: 720px; }
+.chip { display: inline-block; padding: 5px 12px; margin: 0 6px 6px 0; border-radius: 999px; font-size: .78rem;
+  font-weight: 600; background: rgba(255,255,255,.12); border: 1px solid rgba(255,255,255,.22); color: #e0e7ff; }
+
+/* ---------- agent pipeline ---------- */
+.pipe { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin: 6px 0 20px 0; }
+.step { background: var(--card); border: 1.5px solid var(--line); border-radius: 16px; padding: 14px 10px;
+  text-align: center; transition: all .2s; }
+.step .ic { font-size: 1.6rem; }
+.step .nm { font-weight: 700; color: var(--ink); font-size: .9rem; margin-top: 4px; }
+.step .ds { color: var(--muted); font-size: .72rem; margin-top: 2px; line-height: 1.25; }
+.step.done { border-color: #a7f3d0; background: #ecfdf5; }
+.step.done .nm::after { content: " ✓"; color: var(--ok); }
+.step.active { border-color: var(--brand); background: #eef2ff; box-shadow: 0 0 0 4px rgba(79,70,229,.15); }
+@media (max-width: 800px) { .pipe { grid-template-columns: repeat(3, 1fr); } }
+
+/* ---------- cards ---------- */
+.qbox { background: var(--soft); border: 1px solid var(--line); border-left: 5px solid var(--brand);
+  border-radius: 14px; padding: 14px 18px; margin-bottom: 16px; color: var(--ink); }
+.qbox .lbl { font-size: .72rem; font-weight: 700; color: var(--brand); text-transform: uppercase; letter-spacing: .08em; }
+.qbox .q { font-size: 1.15rem; font-weight: 700; margin-top: 2px; }
+.kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 18px; }
+@media (max-width: 800px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+.kpi { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px;
+  box-shadow: 0 1px 2px rgba(15,23,42,.04); }
+.kpi .l { font-size: .75rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+.kpi .v { font-size: 1.7rem; font-weight: 800; color: var(--ink); margin-top: 4px; font-family: 'JetBrains Mono', monospace; }
+.kpi .s { font-size: .75rem; color: var(--muted); }
+.kpi.score .v { color: var(--sc); }
+
+.verdict { border-radius: 14px; padding: 14px 18px; margin: 4px 0 14px 0; border: 1px solid var(--line); background: var(--soft); color: var(--ink); }
+.badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: .72rem; font-weight: 700; margin-right: 6px; }
+.b-web { background: #e0f2fe; color: #0369a1; } .b-pdf { background: #fef3c7; color: #92400e; }
+.b-ok { background: #d1fae5; color: #065f46; } .b-warn { background: #fef3c7; color: #92400e; } .b-bad { background: #fee2e2; color: #991b1b; }
+
+/* ---------- report ---------- */
+.report-wrap { background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 8px 28px 18px 28px; color: var(--ink); }
+
+/* ---------- streamlit widgets ---------- */
+.stTabs [data-baseweb="tab-list"] { gap: 6px; }
+.stTabs [data-baseweb="tab"] { border-radius: 10px 10px 0 0; padding: 8px 16px; font-weight: 600; }
+div.stButton > button, div.stFormSubmitButton > button, div.stDownloadButton > button {
+  border-radius: 12px; font-weight: 600; border: 1px solid var(--line); }
+button[kind^="primary"] { background: linear-gradient(120deg, var(--brand), var(--brand2)) !important;
+  border: none !important; color: #fff !important; }
+button[kind^="primary"]:hover { filter: brightness(1.08); }
+.stTabs [aria-selected="true"] { color: var(--brand) !important; }
+.stTabs [data-baseweb="tab-highlight"] { background-color: var(--brand) !important; }
+[data-testid="stVerticalBlockBorderWrapper"] h2 { font-size: 1.35rem; margin-top: .6rem; }
+[data-testid="stVerticalBlockBorderWrapper"] h3 { font-size: 1.1rem; }
+[data-testid="stVerticalBlockBorderWrapper"] table { font-size: .9rem; }
+section[data-testid="stSidebar"] { background: #f8fafc; border-right: 1px solid var(--line); }
+.side-brand { font-weight: 800; font-size: 1.25rem; color: var(--ink); }
+.side-note { font-size: .8rem; color: var(--muted); }
+.flow-item { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; font-size: .85rem; color: var(--ink); }
+.flow-num { flex: none; width: 22px; height: 22px; border-radius: 50%; background: #eef2ff; color: var(--brand);
+  font-weight: 700; font-size: .72rem; display: flex; align-items: center; justify-content: center; }
+.footer { text-align: center; color: var(--muted); font-size: .8rem; margin-top: 28px; }
+</style>
+"""
+
+STEPS = [  # (graph node, icon, name, short description)
+    ("planner", "🧭", "Planner", "splits the question"),
+    ("human_review", "👤", "You", "approve the plan"),
+    ("researcher", "🌐", "Researcher", "web + PDF vector search"),
+    ("analyst", "📊", "Analyst", "facts & numbers"),
+    ("writer", "✍️", "Writer", "cited report"),
+    ("critic", "🧐", "Critic", "fact-check & loop"),
+]
+
+
+def html(block):
+    """Render raw HTML (lines are stripped so Markdown never turns them into code blocks)."""
+    st.markdown("\n".join(line.strip() for line in block.splitlines()), unsafe_allow_html=True)
+
+
+def pipeline_html(done=(), active=None):
+    cells = []
+    for key, icon, name, desc in STEPS:
+        cls = "active" if key == active else ("done" if key in done else "")
+        cells.append(f'<div class="step {cls}"><div class="ic">{icon}</div>'
+                     f'<div class="nm">{name}</div><div class="ds">{desc}</div></div>')
+    return f'<div class="pipe">{"".join(cells)}</div>'
+
+
+def kpi(label, value, sub="", extra_cls="", style=""):
+    return (f'<div class="kpi {extra_cls}" style="{style}"><div class="l">{label}</div>'
+            f'<div class="v">{value}</div><div class="s">{sub}</div></div>')
+
+
 ss = st.session_state
 ss.setdefault("stage", "input")      # input → review → done
+html(CSS)
 
 if not GROQ_API_KEY:
     st.error("🔑 GROQ_API_KEY is missing. Add it in Manage app → Settings → Secrets.")
     st.stop()
 
+# ---------------- sidebar ----------------
 with st.sidebar:
-    st.title("🔎 Research Agent X")
-    st.caption("A team of AI agents that researches, writes and fact-checks its own work.")
-
+    html('<div class="side-brand">🔎 Research Agent X</div>'
+         '<div class="side-note">Multi-agent Agentic RAG research assistant</div>')
+    st.write("")
     models = list_chat_models(GROQ_API_KEY)
     wanted = get_secret("MODEL_NAME")
     MODEL = st.selectbox("🧠 Model", models, index=models.index(wanted) if wanted in models else 0)
-
     human_in_loop = st.toggle("👤 Review plan before research", value=True)
-    pdfs = st.file_uploader("📄 Add your own PDFs (optional)", type="pdf", accept_multiple_files=True)
-
+    pdfs = st.file_uploader("📄 Your PDFs (optional)", type="pdf", accept_multiple_files=True,
+                            help="Chunked, embedded and searched with FAISS alongside the web.")
     st.divider()
-    st.markdown("**How it works**\n\n"
-                "1. 🧭 **Planner** splits your question\n"
-                "2. 👤 **You** approve the plan\n"
-                "3. 🌐 **Researcher** web search + vector search (FAISS) in your PDFs\n"
-                "4. 📊 **Analyst** extracts facts & numbers\n"
-                "5. ✍️ **Writer** drafts a cited report\n"
-                "6. 🧐 **Critic** fact-checks, sends back if wrong ↺")
-    st.caption(f"Max critic loops: {MAX_REVISIONS}")
+    flow = "".join(f'<div class="flow-item"><div class="flow-num">{i}</div><div><b>{name}</b> · {desc}</div></div>'
+                   for i, (_, _, name, desc) in enumerate(STEPS, 1))
+    html(f'<div class="side-note" style="font-weight:700;margin-bottom:4px">HOW IT WORKS</div>{flow}')
+    html(f'<div class="side-note" style="margin-top:8px">Max critic loops: {MAX_REVISIONS} · Data as of {TODAY}</div>')
+    st.write("")
     if st.button("🔄 New research", width="stretch"):
         ss.clear()
         st.rerun()
+
+# ---------------- hero ----------------
+html("""
+<div class="hero">
+  <h1>🔎 Research Agent X</h1>
+  <p>Ask a question. A team of AI agents plans the research, searches the web and your PDFs,
+  writes a cited report and fact-checks it before you see it.</p>
+  <span class="chip">LangGraph multi-agent</span><span class="chip">Agentic RAG</span>
+  <span class="chip">FAISS vector search</span><span class="chip">Human-in-the-loop</span>
+  <span class="chip">Self-correcting critic</span><span class="chip">Groq LLM</span>
+</div>
+""")
 
 
 def config():
     return {"configurable": {"thread_id": ss.thread_id}}
 
 
-def run_agents(inputs):
-    """Run the graph and show each agent's progress live."""
+def run_agents(inputs, done_before=()):
+    """Run the graph, lighting up the pipeline and logging each agent live."""
+    done = set(done_before)
+    pipe = st.empty()
+    pipe.markdown(pipeline_html(done, "researcher" if inputs is None else "planner"), unsafe_allow_html=True)
     with st.status("🤖 Agents are working...", expanded=True) as status:
         try:
             for chunk in ss.graph.stream(inputs, config(), stream_mode="updates"):
                 for node, update in chunk.items():
-                    if node.startswith("__") or not update:
+                    if node.startswith("__"):
                         continue
-                    for ev in update.get("trace", []):
-                        st.write(f"**{ev['agent']}**: {ev['summary']} ({ev['seconds']}s)")
-            status.update(label="✅ Done", state="complete", expanded=False)
+                    done.add(node)
+                    nxt = {"planner": "human_review", "human_review": "researcher", "researcher": "analyst",
+                           "analyst": "writer", "writer": "critic"}.get(node)
+                    pipe.markdown(pipeline_html(done, nxt), unsafe_allow_html=True)
+                    for ev in (update or {}).get("trace", []):
+                        st.write(f"**{ev['agent']}**: {ev['summary']} · {ev['seconds']}s")
+            status.update(label="✅ Agents finished", state="complete", expanded=False)
         except Exception as e:
             status.update(label="❌ Something went wrong", state="error")
             msg = str(e)
@@ -468,19 +608,17 @@ def start_research(question):
     st.rerun()
 
 
-# ---------- Stage 1: ask ----------
-st.header("🔎 Research Agent X")
-st.caption("Ask a question. A team of AI agents will plan, search, analyse, write and fact-check a report for you.")
-
+# ---------------- stage 1: ask ----------------
 if ss.stage == "input":
-    with st.form("ask"):
-        question = st.text_input("Your research question",
-                                 placeholder="Compare Tata, Ola and Ather electric scooters in India")
-        submitted = st.form_submit_button("🚀 Start research", type="primary")
+    html(pipeline_html())
+    with st.form("ask", border=True):
+        question = st.text_input("What do you want to research?",
+                                 placeholder="e.g. Compare Tata, Ola and Ather electric scooters in India")
+        submitted = st.form_submit_button("🚀 Start research", type="primary", width="stretch")
     examples = ["Compare Tata, Ola and Ather electric scooters in India",
                 "How is UPI adoption growing in rural India?",
                 "What are the latest trends in small language models?"]
-    st.caption("Or try an example:")
+    st.caption("✨ Or try an example")
     cols = st.columns(len(examples))
     for col, ex in zip(cols, examples):
         if col.button(ex, width="stretch"):
@@ -488,65 +626,86 @@ if ss.stage == "input":
     if submitted and question.strip():
         start_research(question.strip())
 
-# ---------- Stage 2: human reviews the plan ----------
+# ---------------- stage 2: human reviews the plan ----------------
 elif ss.stage == "review":
     values = ss.graph.get_state(config()).values
-    st.info(f"**Question:** {values['question']}")
-    st.subheader("🧭 Review the research plan")
-    st.caption("Edit, delete or add sub-questions (one per line), then approve.")
+    html(pipeline_html({"planner"}, "human_review"))
+    html(f'<div class="qbox"><div class="lbl">Research question</div><div class="q">{escape(values["question"])}</div></div>')
+    st.subheader("👤 Your turn: review the research plan")
+    st.caption("The Planner suggested these searches. Edit, delete or add lines (one per line), then approve.")
     edited = st.text_area("Plan", "\n".join(values["plan"]), height=170, label_visibility="collapsed")
-    if st.button("✅ Approve & start research", type="primary"):
+    if st.button("✅ Approve & start research", type="primary", width="stretch"):
         plan = [line.strip() for line in edited.splitlines() if line.strip()]
         if not plan:
             st.warning("Add at least one sub-question.")
             st.stop()
         ss.graph.update_state(config(), {"plan": plan})
-        ss.result, ss.stage = run_agents(None).values, "done"
+        ss.result, ss.stage = run_agents(None, done_before={"planner", "human_review"}).values, "done"
         st.rerun()
 
-# ---------- Stage 3: results ----------
+# ---------------- stage 3: results ----------------
 elif ss.stage == "done" and ss.get("result"):
     r = ss.result
     trace = r.get("trace", [])
     critique = r.get("critique", {})
     sources = r.get("sources", [])
+    score = critique.get("score", 0) or 0
+    n_pdf = sum(s["url"].startswith("pdf://") for s in sources)
+    score_color = "#059669" if score >= 8 else ("#d97706" if score >= 5 else "#dc2626")
 
-    st.info(f"**Question:** {r['question']}")
-    cols = st.columns(5)
-    cols[0].metric("🧐 Critic score", f"{critique.get('score', '-')}/10")
-    cols[1].metric("🌐 Sources", len(sources))
-    cols[2].metric("🔁 Critic loops", r.get("revisions", 0))
-    cols[3].metric("🔢 Tokens", f"{sum(e['tokens'] for e in trace):,}")
-    cols[4].metric("⏱️ Time", f"{sum(e['seconds'] for e in trace):.1f}s")
+    html(pipeline_html({k for k, *_ in STEPS}))
+    html(f'<div class="qbox"><div class="lbl">Research question</div><div class="q">{escape(r["question"])}</div></div>')
+    html('<div class="kpis">'
+         + kpi("Critic score", f"{score}/10", critique.get("verdict", "").replace("_", " "), "score", f"--sc:{score_color}")
+         + kpi("Sources", len(sources), f"{len(sources) - n_pdf} web · {n_pdf} PDF")
+         + kpi("Critic loops", r.get("revisions", 0), f"max {MAX_REVISIONS}")
+         + kpi("Tokens", f"{sum(e['tokens'] for e in trace):,}", MODEL.split("/")[-1])
+         + kpi("Time", f"{sum(e['seconds'] for e in trace):.0f}s", f"{len(trace)} agent steps")
+         + '</div>')
 
-    tab1, tab2, tab3, tab4 = st.tabs(["📄 Report", "📊 Analysis", "🌐 Sources", "🔍 Agent trace"])
+    tab1, tab2, tab3, tab4 = st.tabs(["📄  Report", "📊  Analysis", f"🌐  Sources ({len(sources)})", "🔍  Agent trace"])
 
     with tab1:
         report = r.get("report", "")
-        st.markdown(report)
+        with st.container(border=True):
+            st.markdown(report)
         refs = "\n".join(f"[{s['id']}] {s['title']}: {s['url']}" for s in sources)
         st.download_button("⬇️ Download report (.md)", f"# {r['question']}\n\n{report}\n\n## Sources\n{refs}",
-                           file_name="research_report.md")
+                           file_name="research_report.md", type="primary")
 
     with tab2:
         chart = r.get("chart")
         if chart:
-            st.subheader(chart["title"])
-            st.bar_chart(pd.DataFrame({chart.get("unit") or "value": chart["values"]}, index=chart["labels"]))
-        st.markdown(r.get("analysis", ""))
+            with st.container(border=True):
+                st.markdown(f"**📈 {chart['title']}**")
+                st.bar_chart(pd.DataFrame({chart.get("unit") or "value": chart["values"]}, index=chart["labels"]),
+                             color="#4f46e5")
+        with st.container(border=True):
+            st.markdown("**🔑 Key findings from the Analyst**")
+            st.markdown(r.get("analysis", ""))
 
     with tab3:
         for s in sources:
             is_pdf = s["url"].startswith("pdf://")
-            with st.expander(f"{'📄' if is_pdf else '🌐'} [{s['id']}] {s['title']}"):
-                score = f" · similarity {s['score']}" if "score" in s else ""
-                st.caption(f"Found by: {s['query']}{score}")
-                st.write(s["content"])
+            badge = '<span class="badge b-pdf">📄 PDF</span>' if is_pdf else '<span class="badge b-web">🌐 WEB</span>'
+            sim = f'<span class="badge b-ok">similarity {s["score"]}</span>' if "score" in s else ""
+            with st.container(border=True):
+                html(f'{badge}{sim}<b>[{s["id"]}] {escape(s["title"])}</b>')
+                st.caption(f"Found by query: {s['query']}")
+                st.write(s["content"][:500] + ("…" if len(s["content"]) > 500 else ""))
                 if not is_pdf:
-                    st.markdown(f"[Open source]({s['url']})")
+                    st.markdown(f"[Open source ↗]({s['url']})")
 
     with tab4:
-        st.caption("Every agent step with time and token usage (observability).")
-        st.dataframe(pd.DataFrame(trace), width="stretch", hide_index=True)
-        st.subheader("Final critic verdict")
-        st.json(critique)
+        verdict = critique.get("verdict", "-")
+        vcls = "b-ok" if verdict == "approve" else "b-warn"
+        issues = "".join(f"<li>{escape(i)}</li>" for i in critique.get("issues", [])) or "<li>No issues found</li>"
+        html(f'<div class="verdict"><span class="badge {vcls}">{verdict.replace("_", " ").upper()}</span>'
+             f'<b>Final critic verdict · {score}/10</b><ul style="margin:8px 0 0 0">{issues}</ul></div>')
+        st.caption("Every agent step with latency and token usage (observability).")
+        st.dataframe(pd.DataFrame(trace), width="stretch", hide_index=True,
+                     column_config={"agent": "Agent", "summary": "What it did",
+                                    "tokens": st.column_config.NumberColumn("Tokens", format="%d"),
+                                    "seconds": st.column_config.NumberColumn("Seconds", format="%.2f")})
+
+html('<div class="footer">Built with LangGraph · Streamlit · Groq · FAISS — Research Agent X</div>')
